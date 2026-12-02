@@ -227,6 +227,14 @@ dialog h4 { margin: 1rem 0 .4rem; color: var(--gold); }
 .pwhy { font-size: .82rem; color: #e8a26a; }
 
 .empty { grid-column: 1 / -1; text-align: center; max-width: 560px; margin: 8vh auto; }
+.welcome { max-width: 680px; }
+.welcome h2 { margin: 2.2rem 0 .4rem; }
+.welcome-list { text-align: left; display: flex; flex-direction: column; gap: .5rem; }
+.welcome-list .orowv { display: flex; justify-content: space-between; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.welcome-list .row { display: flex; gap: .4rem; }
+.robar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .6rem .8rem; margin-bottom: .8rem; border: 1px solid var(--gold); border-radius: 8px; background: var(--bg2); }
+.robar .row { display: flex; gap: .4rem; }
+body.readonly .side button:disabled, body.readonly .panel button:disabled, body.readonly .panel label.btn { display: none; }
 .empty-crest { font-size: 4rem; color: var(--gold); }
 .empty h1 { margin: .3rem 0 .6rem; font-size: 2rem; }
 .empty p { color: var(--ink2); margin-bottom: 1.4rem; }

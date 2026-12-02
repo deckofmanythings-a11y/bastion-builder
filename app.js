@@ -25,6 +25,18 @@ const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return nu
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* storage blocked */ } };
 
 let state = { bastions: [], activeId: lsGet(ACTIVE_KEY) };
+// Which Bastions this device may edit. Everyone can open every Bastion in the campaign, but anyone else's is view-only.
+// A Bastion becomes yours by founding or importing it here, or by claiming it (typing the character's name).
+const MINE_KEY = 'bastion-builder-mine';
+const mine = new Set((() => {
+  const raw = lsGet(MINE_KEY);
+  if (raw != null) { try { return JSON.parse(raw) || []; } catch { return []; } }
+  return state.activeId ? [state.activeId] : []; // players from before this existed keep the Bastion they had open
+})());
+lsSet(MINE_KEY, JSON.stringify([...mine]));
+const isMine = id => mine.has(id);
+function addMine(id) { mine.add(id); lsSet(MINE_KEY, JSON.stringify([...mine])); }
+const firstMine = () => state.bastions.find(x => isMine(x.id))?.id || null;
 let tab = 'facilities';
 let loaded = false;
 const prereqOpen = {}; // bastion id -> whether the prerequisites panel is expanded (UI-only, survives redraws)
@@ -39,7 +51,15 @@ let pushTimer = null, retryTimer = null, pendingRender = false;
 
 function B() { return state.bastions.find(b => b.id === state.activeId) || null; }
 function setActive(id) { state.activeId = id; lsSet(ACTIVE_KEY, id || ''); }
-function save() { if (state.activeId) dirty.add(state.activeId); writeCache(); schedulePush(); }
+function save() {
+  const id = state.activeId;
+  if (id && !isMine(id)) { // someone else's Bastion: never save it from here, put back the shared copy
+    const i = state.bastions.findIndex(x => x.id === id);
+    if (i >= 0 && synced[id]) state.bastions[i] = JSON.parse(synced[id]);
+    toast('This is someone else\'s Bastion, so it\'s view-only here.'); return;
+  }
+  if (id) dirty.add(id); writeCache(); schedulePush();
+}
 function commit() { save(); render(); }
 function writeCache() { lsSet(CACHE_KEY, JSON.stringify({ bastions: state.bastions, versions })); }
 // Mark other Bastions (not just the active one) as changed, e.g. every member of a connection group.
@@ -162,7 +182,7 @@ function acceptRow(row) {
 function removeLocal(id) {
   state.bastions = state.bastions.filter(x => x.id !== id);
   delete versions[id]; delete synced[id]; dirty.delete(id);
-  if (state.activeId === id) setActive(state.bastions[0]?.id || null);
+  if (state.activeId === id) setActive(firstMine());
   writeCache(); safeRender();
 }
 
@@ -184,7 +204,7 @@ function onRemote(p) {
   if (row.version <= (versions[row.id] || 0)) return;
   const hadLocal = dirty.has(row.id);
   acceptRow(row); dirty.delete(row.id);
-  if (!B()) setActive(row.id);
+  if (!B() && isMine(row.id)) setActive(row.id);
   if (hadLocal && row.id === state.activeId) toast(`Someone else changed "${row.data.name}" — showing their version.`);
   safeRender();
 }
@@ -208,7 +228,7 @@ async function boot() {
   offlineMade.forEach(b => { state.bastions.push(b); dirty.add(b.id); });
   loaded = true;
   await offerLegacyUpload(onServer);
-  if (!B()) setActive(state.bastions[0]?.id || null);
+  if (!B()) setActive(firstMine()); // nothing of yours yet: the welcome page, never someone else's Bastion
   render();
   if (dirty.size) schedulePush(); else setSync('ok');
   sb.channel(`bb:${CAMPAIGN}`)
@@ -226,7 +246,7 @@ async function offerLegacyUpload(onServer) {
   if (!legacy.length) { lsSet(LEGACY_DONE_KEY, '1'); return; }
   const names = legacy.map(b => `• ${b.name}${b.character ? ` (${b.character})` : ''}`).join('\n');
   if (confirm(`This device has ${legacy.length} Bastion${legacy.length > 1 ? 's' : ''} saved from before the party list was shared:\n\n${names}\n\nAdd ${legacy.length > 1 ? 'them' : 'it'} to the shared list so everyone can see ${legacy.length > 1 ? 'them' : 'it'}?`)) {
-    for (const b of legacy) { state.bastions.push(b); dirty.add(b.id); }
+    for (const b of legacy) { state.bastions.push(b); dirty.add(b.id); addMine(b.id); }
     setActive(legacy[0].id);
   }
   lsSet(LEGACY_DONE_KEY, '1'); // the old save stays in localStorage untouched either way
@@ -243,7 +263,7 @@ function newBastion(name = 'New Bastion') {
     extraDefenders: 0, armoryStocked: false, innerPeace: false,
     stash: [], log: [], pendingEvent: null, present: true, mode: 'orders', draft: {},
   };
-  state.bastions.push(b);
+  state.bastions.push(b); addMine(b.id);
   setActive(b.id);
   addLog(b, 'Bastion founded.');
   return b;
@@ -682,6 +702,7 @@ function render() {
   renderTop();
   const b = B();
   const app = $('#app');
+  document.body.classList.toggle('readonly', !!b && !isMine(b.id));
   if (!b) { app.innerHTML = loaded ? emptyView() : '<div class="empty"><div class="empty-crest">♜</div><h1>Gathering the party&rsquo;s Bastions…</h1></div>'; return; }
   for (const f of b.specials) {
     f.options ||= {}; syncHirelings(f);
@@ -697,17 +718,43 @@ function render() {
       </nav>
       <div class="panel">${tab === 'facilities' ? facilitiesView(b) : tab === 'turn' ? turnView(b) : tab === 'stash' ? stashView(b) : tab === 'connections' ? connectionsView(b) : tab === 'maps' ? mapsView(b) : logView(b)}</div>
     </section>`;
+  if (!isMine(b.id)) { // view-only: switch off every control except looking around and downloading
+    app.querySelectorAll('input,select,textarea,button').forEach(el => { if (!roAllowed(el)) el.disabled = true; });
+    app.querySelector('.main').insertAdjacentHTML('afterbegin', `<div class="robar"><span>👁 Viewing <b>${esc(b.name)}</b>${b.character ? ` (${esc(b.character)})` : ''}. It's someone else's Bastion, so it's view-only on this device.</span>
+      <span class="row"><button class="btn xs ghost" data-claim="${b.id}" title="Only if this really is your Bastion: you'll type the character's name to confirm">This is mine</button><button class="btn xs" data-act="home">Back to start</button></span></div>`);
+  }
+}
+const RO_ACTS = ['dlMapSvg', 'dlMapPng', 'dlFurn', 'bpSvg', 'bpPng'];
+const roAllowed = el => !!(el.dataset.tab || el.dataset.openBastion || RO_ACTS.includes(el.dataset.act) || el.id === 'furnFloor' || el.id === 'furnLabels');
+// claim a Bastion for this device (a player on a new phone or browser): the character's name must match
+function claimBastion(id) {
+  const x = state.bastions.find(y => y.id === id); if (!x) return;
+  nameGate(x, `Make ${x.name} yours on this device, so you can change it`, () => { addMine(id); setActive(id); render(); toast(`${x.name} is yours on this device.`); });
 }
 
 function renderTop() {
   const sel = $('#bastionSelect');
-  sel.innerHTML = state.bastions.length
-    ? state.bastions.map(b => `<option value="${b.id}" ${b.id === state.activeId ? 'selected' : ''}>${esc(b.name)}${b.character ? ` — ${esc(b.character)}` : ''}</option>`).join('')
-    : '<option>No bastions yet</option>';
-  sel.disabled = !state.bastions.length;
+  const opt = b => `<option value="${b.id}" ${b.id === state.activeId ? 'selected' : ''}>${esc(b.name)}${b.character ? ` — ${esc(b.character)}` : ''}</option>`;
+  const mineL = state.bastions.filter(b => isMine(b.id)), others = state.bastions.filter(b => !isMine(b.id));
+  sel.innerHTML = `<option value="" ${B() ? '' : 'selected'}>⌂ Start page</option>`
+    + (mineL.length ? `<optgroup label="Your Bastions">${mineL.map(opt).join('')}</optgroup>` : '')
+    + (others.length ? `<optgroup label="Party (view only)">${others.map(opt).join('')}</optgroup>` : '');
 }
 
 function emptyView() {
+  const list = state.bastions;
+  if (list.length) return `<div class="empty welcome">
+    <div class="empty-crest">♜</div>
+    <h1>Raise your Bastion</h1>
+    <p>At level 5, every adventurer can claim a Bastion: a home, a stronghold, and a place of power. Start yours here. It's blank until you build it, and only you can change it from this device.</p>
+    <button class="btn big" data-act="new">Found a new Bastion</button>
+    <h2>Already have one?</h2>
+    <p class="small">On a new phone or browser, find your Bastion and choose <b>This is mine</b>. You'll type the character's name to confirm. Anyone, the DM included, can <b>View</b> any Bastion in the party, but only its owner can change it.</p>
+    <div class="card welcome-list">${list.map(x => `<div class="orowv">
+      <div><b>${esc(x.name)}</b>${x.character ? ` <span class="small">— ${esc(x.character)}, Lv ${x.level}</span>` : ''}${x.campaign ? ` <span class="badge">${esc(x.campaign)}</span>` : ''}</div>
+      <span class="row">${isMine(x.id) ? `<button class="btn xs" data-open-bastion="${x.id}">Open</button>` : `<button class="btn xs ghost" data-open-bastion="${x.id}">View</button><button class="btn xs ghost" data-claim="${x.id}">This is mine</button>`}</span>
+    </div>`).join('')}</div>
+  </div>`;
   return `<div class="empty">
     <div class="empty-crest">♜</div>
     <h1>Raise your Bastion</h1>
@@ -1234,11 +1281,11 @@ function askDeleteMap(b, mapId) {
 // Locks: a locked graph-paper map (b.lineMap.locked) or traced blueprint (bp.locked) can still be redrawn, overwritten,
 // deleted or unlocked, but only after typing the character's name exactly, the same check as deleting an uploaded map.
 const mapLocked = b => !!b.lineMap?.locked;
-let gateFn = null;
+let gateFn = null, gateWho = '';
 function nameGate(b, what, fn) {
   const who = delName(b);
   if (!who) { if (confirm(`This is locked. ${what}?`)) fn(); return; }
-  gateFn = fn;
+  gateFn = fn; gateWho = who;
   showModal(`<div class="mhead"><h2>🔒 Locked</h2><button class="btn ghost sm" data-close>Cancel</button></div>
     <p>${esc(what)}?</p>
     <p>To confirm, type the character's name exactly as shown (capitals count): <b class="exact-name">${esc(who)}</b></p>
@@ -1534,13 +1581,16 @@ function toast(msg) {
 
 // ---------- events wiring ----------
 document.addEventListener('click', (e) => {
-  const el = e.target.closest('[data-act],[data-tab],[data-mode],[data-pick],[data-close],[data-ev-act],[data-pick-event],[data-creature-del],[data-open-bastion],[data-nook-del],[data-map-del],[data-main-map]');
+  const el = e.target.closest('[data-act],[data-tab],[data-mode],[data-pick],[data-close],[data-ev-act],[data-pick-event],[data-creature-del],[data-open-bastion],[data-nook-del],[data-map-del],[data-main-map],[data-claim]');
   if (!el) return;
   const b = B();
+  if (el.dataset.claim) { claimBastion(el.dataset.claim); return; }
+  if (el.dataset.act === 'home') { setActive(null); render(); window.scrollTo(0, 0); return; }
+  if (b && !isMine(b.id) && !el.closest('#modal') && !(el.dataset.tab || el.dataset.openBastion || RO_ACTS.includes(el.dataset.act) || el.dataset.act === 'new')) return; // view-only
   if (el.dataset.mapDel) { askDeleteMap(b, el.dataset.mapDel); return; }
   if (el.dataset.mainMap != null) { if (el.dataset.mainMap) b.mainMap = el.dataset.mainMap; else delete b.mainMap; commit(); window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
   if (el.dataset.act === 'gateGo') {
-    if (($('#gateName')?.value || '').trim() !== delName(b)) { toast("The name doesn't match."); return; }
+    if (($('#gateName')?.value || '').trim() !== gateWho) { toast("The name doesn't match."); return; }
     const f = gateFn; gateFn = null; closeModal(); f?.(); return;
   }
   if (el.dataset.act === 'mapDelGo') { deleteMap(b.id, el.dataset.map, $('#mapDelName')?.value || ''); return; }
@@ -1683,7 +1733,7 @@ document.addEventListener('click', (e) => {
 // map delete confirm: the button only unlocks once the name matches exactly
 document.addEventListener('input', (e) => {
   const pair = { mapDelName: '#mapDelGo', gateName: '#gateGo' }[e.target.id]; if (!pair) return;
-  const go = $(pair), b = B(); if (go && b) go.disabled = e.target.value.trim() !== delName(b);
+  const go = $(pair), b = B(); if (go) go.disabled = e.target.value.trim() !== (pair === '#gateGo' ? gateWho : b ? delName(b) : '');
 });
 document.addEventListener('keydown', (e) => {
   if (e.target.id === 'mapDelName' && e.key === 'Enter' && !$('#mapDelGo')?.disabled) { e.preventDefault(); $('#mapDelGo').click(); }
@@ -1691,8 +1741,10 @@ document.addEventListener('keydown', (e) => {
 });
 
 document.addEventListener('change', (e) => {
-  const el = e.target; const b = B(); if (!b) return;
-  if (el.id === 'bastionSelect') { setActive(el.value); render(); return; }
+  const el = e.target;
+  if (el.id === 'bastionSelect') { setActive(el.value || null); render(); window.scrollTo(0, 0); return; }
+  const b = B(); if (!b) return;
+  if (!isMine(b.id) && !roAllowed(el) && el.id !== 'importInput') { render(); return; } // view-only
   if (el.id === 'importInput') return importFile(el);
   if (el.id === 'mapUpload') return uploadMaps(el);
   if (el.id === 'aiLayout') { aiDraft[b.id] = el.value; return; }
@@ -1807,7 +1859,7 @@ function importFile(input) {
     const data = JSON.parse(txt);
     const list = Array.isArray(data.bastions) ? data.bastions : (data.id && data.specials ? [data] : null);
     if (!list) throw new Error('Not a Bastion Builder export');
-    for (const nb of list) { const i = state.bastions.findIndex(x => x.id === nb.id); if (i >= 0) state.bastions[i] = nb; else state.bastions.push(nb); dirty.add(nb.id); }
+    for (const nb of list) { const i = state.bastions.findIndex(x => x.id === nb.id); if (i >= 0) state.bastions[i] = nb; else state.bastions.push(nb); dirty.add(nb.id); addMine(nb.id); }
     setActive(list[0].id); commit(); toast(`Imported ${list.length} bastion${list.length > 1 ? 's' : ''}.`);
   }).catch(err => toast(`Import failed: ${err.message}`)).finally(() => { input.value = ''; });
 }
